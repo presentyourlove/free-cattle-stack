@@ -2,6 +2,10 @@ name: r2-usage
 # Safeguard 6: daily R2 usage check for bucket free-cattle-files.
 # At 80% or more of the 10 GB free tier this opens an alert issue.
 # At 90% or more the run also fails, so GitHub emails the owner.
+# Hardened 2026-12-05: the heartbeat step runs with if: always() and pings
+# the healthchecks /fail URL when the check step itself did not succeed,
+# so a broken check signals immediately instead of going silently DOWN.
+# The GraphQL call also retries transient failures (see the check script).
 on:
   schedule:
     - cron: "23 4 * * *"   # daily, 04:23 UTC
@@ -33,11 +37,16 @@ jobs:
           echo "::error::R2 storage at ${{ steps.r2.outputs.storage_gb }} GB is over the 90 percent safeguard line."
           exit 1
       - name: Heartbeat to healthchecks.io (dead-man's switch)
+        if: always()
         env:
           HC_PING_URL: ${{ secrets.HC_PING_R2 }}
         run: |
-          if [ -n "$HC_PING_URL" ]; then
+          if [ -z "$HC_PING_URL" ]; then
+            echo "HC_PING_R2 secret not set yet - heartbeat skipped"
+            exit 0
+          fi
+          if [ "${{ steps.r2.outcome }}" = "success" ]; then
             curl -fsS -m 10 "$HC_PING_URL" > /dev/null && echo "healthchecks heartbeat sent"
           else
-            echo "HC_PING_R2 secret not set yet - heartbeat skipped"
+            curl -fsS -m 10 "$HC_PING_URL/fail" > /dev/null && echo "healthchecks FAIL ping sent (check step did not succeed)"
           fi
