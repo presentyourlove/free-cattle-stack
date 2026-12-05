@@ -12,10 +12,15 @@ set. Exit code is 0 unless the check itself failed (missing credentials
 or an API error), so a broken check is loud instead of silently green.
 Operations counts (Class A / B) are best-effort: printed when the API
 returns them, never fatal.
+
+Hardened 2026-12-05: the GraphQL call retries transient failures
+(network errors, HTTP 429/5xx) up to 3 attempts with backoff, so one
+flaky response no longer fails the whole daily check.
 """
 import json
 import os
 import sys
+import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -50,7 +55,7 @@ query($accountTag: String!, $start: Date!, $monthStart: Date!, $end: Date!) {
 """
 
 
-def graphql(variables):
+def graphql_once(variables):
     body = json.dumps({"query": QUERY, "variables": variables}).encode()
     req = urllib.request.Request("https://api.cloudflare.com/client/v4/graphql", data=body, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -60,6 +65,28 @@ def graphql(variables):
     if out.get("errors"):
         raise RuntimeError(f"GraphQL errors: {out['errors']}")
     return out["data"]["viewer"]["accounts"][0]
+
+
+def graphql(variables, attempts=3):
+    # Retry transient failures (network errors, HTTP 429/5xx) with
+    # backoff. A parsed GraphQL "errors" response is deterministic,
+    # so it is raised immediately instead of retried.
+    delay = 5
+    for attempt in range(1, attempts + 1):
+        try:
+            return graphql_once(variables)
+        except RuntimeError:
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == attempts:
+                raise
+            print(f"GraphQL HTTP {e.code} (attempt {attempt}/{attempts}); retrying in {delay}s", file=sys.stderr)
+        except Exception as e:
+            if attempt == attempts:
+                raise
+            print(f"GraphQL call failed (attempt {attempt}/{attempts}): {e}; retrying in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        delay *= 3
 
 
 def main():
